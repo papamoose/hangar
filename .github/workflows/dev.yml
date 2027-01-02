@@ -1,0 +1,157 @@
+name: Dev image
+
+# Keeps the branch dev and the dev image of this fork up to date: dev is main,
+# which follows upstream, plus every papamoose/* branch that upstream has not
+# merged yet.
+#
+# This file lives only on dev, and dev is the default branch of the fork, so
+# that GitHub runs the schedule below. main stays the same as upstream.
+#
+# Every 10 minutes the job compares the heads of main and of all papamoose/*
+# branches with the heads that dev records in its last commit. When one has
+# changed, or a branch was added or deleted, it makes dev again from
+# origin/main and the unmerged branches, keeps this file, force-pushes dev and
+# builds the image. Otherwise it stops. Run workflow does the same at once;
+# set "force" to rebuild without a change.
+#
+# A branch counts as merged when git cherry finds every one of its commits in
+# main, so a squash merge upstream also counts. A merge conflict fails the run;
+# rebase that branch on main.
+#
+# Image: ghcr.io/papamoose/hangar, tags dev and dev-<commit>. The version that
+# Hangar reports is dev-<commit>, and the labels say dev.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild dev and the image even if no branch changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/papamoose/hangar
+
+jobs:
+  branch:
+    name: Make dev from main and papamoose/*
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.make.outputs.changed }}
+      sha: ${{ steps.make.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+      - id: make
+        name: Merge the unmerged papamoose/* branches into main
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          branches=$(git for-each-ref --format='%(refname:strip=3)' 'refs/remotes/origin/papamoose/')
+          heads="main=$(git rev-parse origin/main)"
+          for b in $branches; do
+            heads="$heads $b=$(git rev-parse "origin/$b")"
+          done
+          recorded=$(git log -1 --format='%(trailers:key=Dev-Heads,valueonly)' origin/dev | tr -d '\n')
+          if [ "$heads" = "$recorded" ] && [ "$FORCE" != "true" ]; then
+            echo "No change since the last build."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp .github/workflows/dev.yml "$RUNNER_TEMP/dev.yml"
+          git checkout -B dev origin/main
+          merged=()
+          for b in $branches; do
+            unmerged=$(git cherry origin/main "origin/$b")
+            if ! grep -q '^+' <<<"$unmerged"; then
+              echo "skip $b: merged upstream"
+              continue
+            fi
+            if ! git merge --no-ff --no-edit "origin/$b"; then
+              echo "::error::$b does not merge cleanly into main. Rebase it on main."
+              exit 1
+            fi
+            merged+=("$b")
+          done
+          mkdir -p .github/workflows
+          cp "$RUNNER_TEMP/dev.yml" .github/workflows/dev.yml
+          git add .github/workflows/dev.yml
+          git commit -m "ci: build the dev image" -m "Branches: ${merged[*]:-none}" -m "Dev-Heads: $heads"
+          git push --force origin dev
+          {
+            echo "changed=true"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+  image:
+    name: Build and push the dev image
+    needs: branch
+    if: needs.branch.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.branch.outputs.sha }}
+          fetch-depth: 0
+      - name: Build metadata
+        id: vars
+        run: |
+          set -euo pipefail
+          short=$(git rev-parse --short HEAD)
+          # The papamoose/* branches in dev, from the merge commits.
+          branches=$(git log --merges --format=%s origin/main..HEAD \
+            | sed -n "s/^Merge remote-tracking branch 'origin\/\(.*\)' into dev$/\1/p" | sort | paste -sd, -)
+          {
+            echo "short=$short"
+            echo "date=$(git log -1 --format=%cI)"
+            echo "version=dev-$short"
+            echo "branches=${branches:-none}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:dev
+            ${{ env.IMAGE }}:dev-${{ steps.vars.outputs.short }}
+          labels: |
+            org.opencontainers.image.title=Hangar (dev)
+            org.opencontainers.image.description=Hangar dev build: main plus the unmerged papamoose/* branches. Not a release.
+            org.opencontainers.image.version=${{ steps.vars.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.vars.outputs.short }}
+            org.opencontainers.image.source=https://github.com/papamoose/hangar
+            org.opencontainers.image.licenses=Elastic-2.0
+            io.github.papamoose.hangar.branches=${{ steps.vars.outputs.branches }}
+          build-args: |
+            VERSION=${{ steps.vars.outputs.version }}
+            COMMIT=${{ steps.vars.outputs.short }}
+            DATE=${{ steps.vars.outputs.date }}
+          cache-from: type=gha,scope=dev
+          cache-to: type=gha,scope=dev,mode=max
